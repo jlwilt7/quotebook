@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0d0720">
+<title>Who Said That?!</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fredoka+One&family=Nunito:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/app.css">
+
+<!-- Config must load first. Copy config.example.js → config.js and fill in. -->
+<script src="config.js"></script>
+
+<!-- Supabase UMD client. -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+
+<!-- React (production) + Babel standalone for in-browser JSX. -->
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" crossorigin></script>
+
+<script src="assets/shared.js"></script>
+<script type="text/babel" src="assets/atoms.jsx" data-presets="env,react"></script>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="env,react">
+const { useState, useEffect, useRef, useMemo } = React;
+const { supabase, AVATARS } = window.QB;
+const { Avatar, Card, Btn, Screen, Confetti, TimerBar, Spinner, Stat } = window.QB.Atoms;
+
+// ── URL + storage ────────────────────────────────────────────────────────────
+function getUrlCode() {
+  const u = new URL(location.href);
+  const c = u.searchParams.get('code');
+  return c ? c.toUpperCase() : '';
+}
+function setUrlCode(code) {
+  const u = new URL(location.href);
+  if (code) u.searchParams.set('code', code); else u.searchParams.delete('code');
+  history.replaceState(null, '', u.toString());
+}
+
+// ── Data hooks (read-only from player side) ──────────────────────────────────
+function useRoom(code) {
+  const [room, setRoom] = useState(null);
+  const [missing, setMissing] = useState(false);
+  useEffect(() => {
+    if (!code) return;
+    let active = true;
+    (async () => {
+      const { data } = await supabase.from('rooms').select('*').eq('code', code).maybeSingle();
+      if (!active) return;
+      if (!data) setMissing(true); else setRoom(data);
+    })();
+    const ch = supabase.channel('p-room:' + code)
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'rooms', filter: `code=eq.${code}` },
+        (payload) => {
+          if (payload.eventType === 'DELETE') { setMissing(true); setRoom(null); return; }
+          if (payload.new) setRoom(payload.new);
+        })
+      .subscribe();
+    return () => { active = false; supabase.removeChannel(ch); };
+  }, [code]);
+  return { room, missing };
+}
+
+function usePlayers(code) {
+  const [players, setPlayers] = useState([]);
+  useEffect(() => {
+    if (!code) return;
+    let active = true;
+    const refresh = async () => {
+      const { data } = await supabase.from('players').select('*')
+        .eq('room_code', code).order('joined_at', { ascending: true });
+      if (active) setPlayers(data || []);
+    };
+    refresh();
+    const ch = supabase.channel('p-players:' + code)
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'players', filter: `room_code=eq.${code}` },
+        refresh)
+      .subscribe();
+    return () => { active = false; supabase.removeChannel(ch); };
+  }, [code]);
+  return players;
+}
+
+function useRound(code, roundNum) {
+  const [round, setRound] = useState(null);
+  useEffect(() => {
+    setRound(null);
+    if (!code || !roundNum) return;
+    let active = true;
+    const refresh = async () => {
+      const { data } = await supabase.from('rounds').select('*')
+        .eq('room_code', code).eq('round_num', roundNum).maybeSingle();
+      if (active && data) setRound(data);
+    };
+    refresh();
+    // Also listen in case the round row arrives slightly after the state flip.
+    const ch = supabase.channel(`p-round:${code}:${roundNum}`)
+      .on('postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'rounds', filter: `room_code=eq.${code}` },
+        (payload) => { if (payload.new?.round_num === roundNum) setRound(payload.new); })
+      .subscribe();
+    return () => { active = false; supabase.removeChannel(ch); };
+  }, [code, roundNum]);
+  return round;
+}
+
+function useMyGuess(code, roundNum, playerId) {
+  const [guess, setGuess] = useState(null);
+  useEffect(() => {
+    setGuess(null);
+    if (!code || !roundNum || !playerId) return;
+    let active = true;
+    const refresh = async () => {
+      const { data } = await supabase.from('guesses').select('*')
+        .eq('room_code', code).eq('round_num', roundNum).eq('player_id', playerId).maybeSingle();
+      if (active) setGuess(data || null);
+    };
+    refresh();
+    const ch = supabase.channel(`p-guess:${code}:${roundNum}:${playerId}`)
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'guesses', filter: `room_code=eq.${code}` },
+        (payload) => {
+          const n = payload.new || payload.old;
+          if (n && n.round_num === roundNum && n.player_id === playerId) refresh();
+        })
+      .subscribe();
+    return () => { active = false; supabase.removeChannel(ch); };
+  }, [code, roundNum, playerId]);
+  return guess;
+}
+
+// ── Screens ──────────────────────────────────────────────────────────────────
+
+function CodeEntryScreen({ onCode }) {
+  const [val, setVal] = useState('');
+  const clean = (val || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+  const submit = (e) => {
+    e.preventDefault();
+    if (clean.length === 4) { setUrlCode(clean); onCode(clean); }
+  };
+  return (
+    <Screen bg="radial">
+      <div style={{ textAlign: 'center', width: '100%', maxWidth: 420 }}>
+        <div style={{
+          fontFamily: 'Fredoka One', fontSize: 'clamp(44px, 12vw, 72px)', lineHeight: 1, letterSpacing: 2,
+          background: 'linear-gradient(135deg, #FFE135, #FF6B9D)',
+          WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
+          filter: 'drop-shadow(0 0 30px rgba(255,225,53,0.4))',
+          animation: 'slideDown 0.6s ease-out',
+        }}>WHO SAID<br/>THAT?!</div>
+
+        <Card style={{ marginTop: 32, padding: 28 }} glow="#BF7FFF">
+          <form onSubmit={submit}>
+            <div style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 800, letterSpacing: 3, textTransform: 'uppercase', marginBottom: 12 }}>
+              Enter Room Code
+            </div>
+            <input
+              value={val}
+              onChange={e => setVal(e.target.value)}
+              placeholder="ABCD"
+              autoCapitalize="characters"
+              autoCorrect="off"
+              autoComplete="off"
+              spellCheck="false"
+              maxLength={4}
+              style={{
+                width: '100%', fontFamily: 'Fredoka One', fontSize: 48, letterSpacing: 12,
+                textAlign: 'center', background: 'rgba(255,255,255,0.06)',
+                border: '2px solid var(--card-border)', color: '#FFE135',
+                borderRadius: 18, padding: '16px 0', textTransform: 'uppercase',
+              }}
+            />
+            <Btn
+              variant="primary" size="lg"
+              onClick={submit}
+              disabled={clean.length !== 4}
+              style={{ width: '100%', marginTop: 18 }}
+            >Next →</Btn>
+          </form>
+        </Card>
+      </div>
+    </Screen>
+  );
+}
+
+function JoinFormScreen({ code, onJoined, onChangeCode }) {
+  const [name, setName] = useState('');
+  const [avIdx, setAvIdx] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState(null);
+  const av = AVATARS[avIdx];
+  const trimmed = name.trim().slice(0, 16);
+
+  const join = async (e) => {
+    e?.preventDefault?.();
+    if (!trimmed || loading) return;
+    setLoading(true); setErr(null);
+    const { data, error } = await supabase.from('players')
+      .insert({ room_code: code, name: trimmed, emoji: av.emoji, color: av.color })
+      .select().single();
+    setLoading(false);
+    if (error) { setErr(error.message); return; }
+    window.QB.savePlayer(code, data);
+    onJoined(data);
+  };
+
+  return (
+    <Screen bg="radial">
+      <div style={{ width: '100%', maxWidth: 420 }}>
+        <div style={{ textAlign: 'center' }}>
+          <div style={{
+            fontFamily: 'Fredoka One', fontSize: 44, letterSpacing: 12, color: '#FFE135',
+            textShadow: '0 0 30px rgba(255,225,53,0.5)',
+          }}>{code}</div>
+          <button onClick={onChangeCode} style={{
+            background: 'none', border: 'none', color: 'var(--muted)', fontSize: 12,
+            textDecoration: 'underline', marginTop: 4,
+          }}>change code</button>
+        </div>
+
+        <Card style={{ marginTop: 20, padding: 24 }} glow={av.color}>
+          <form onSubmit={join}>
+            <div style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 800, letterSpacing: 3, textTransform: 'uppercase', marginBottom: 10 }}>
+              Your Name
+            </div>
+            <input
+              value={name}
+              onChange={e => setName(e.target.value)}
+              placeholder="e.g. Jeron"
+              maxLength={16}
+              style={{
+                width: '100%', fontFamily: 'Nunito', fontSize: 22, fontWeight: 800,
+                background: 'rgba(255,255,255,0.06)', border: '2px solid var(--card-border)',
+                color: 'var(--white)', borderRadius: 14, padding: '12px 16px',
+              }}
+            />
+
+            <div style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 800, letterSpacing: 3, textTransform: 'uppercase', marginTop: 18, marginBottom: 10 }}>
+              Pick your avatar
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, 1fr)', gap: 6 }}>
+              {AVATARS.map((a, i) => (
+                <button key={i} type="button" onClick={() => setAvIdx(i)} style={{
+                  aspectRatio: '1 / 1', border: avIdx === i ? `3px solid ${a.color}` : '2px solid transparent',
+                  background: avIdx === i ? `${a.color}22` : 'rgba(255,255,255,0.04)',
+                  borderRadius: '50%', fontSize: 22, padding: 0,
+                  boxShadow: avIdx === i ? `0 0 16px ${a.color}66` : 'none',
+                  transition: 'all 0.15s',
+                }}>{a.emoji}</button>
+              ))}
+            </div>
+
+            <Btn variant="primary" size="lg" onClick={join}
+              disabled={!trimmed || loading} style={{ width: '100%', marginTop: 20 }}>
+              {loading ? 'Joining…' : `Join as ${trimmed || '…'} ${av.emoji}`}
+            </Btn>
+            {err && <div style={{ color: '#FF6B9D', fontSize: 13, marginTop: 10 }}>{err}</div>}
+          </form>
+        </Card>
+      </div>
+    </Screen>
+  );
+}
+
+function LobbyWaitScreen({ me, players }) {
+  return (
+    <Screen bg="radial">
+      <div style={{ textAlign: 'center', width: '100%', maxWidth: 420 }}>
+        <Avatar emoji={me.emoji} color={me.color} size={96} animate/>
+        <div style={{ fontFamily: 'Fredoka One', fontSize: 36, marginTop: 12 }}>{me.name}</div>
+        <div style={{ color: 'var(--muted)', fontSize: 14, marginTop: 6 }}>You're in! 🎉</div>
+
+        <Card style={{ marginTop: 24, padding: 24 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, color: 'var(--muted)' }}>
+            <Spinner size={18}/>
+            <span style={{ fontWeight: 700 }}>Waiting for host to start…</span>
+          </div>
+          <div style={{
+            marginTop: 18, display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center',
+          }}>
+            {players.map(p => (
+              <div key={p.id} title={p.name} style={{
+                display: 'flex', alignItems: 'center', gap: 6,
+                background: p.id === me.id ? `${p.color}33` : `${p.color}14`,
+                border: `1px solid ${p.color}55`, borderRadius: 99, padding: '4px 10px',
+                fontSize: 13, fontWeight: 700,
+              }}>
+                <span style={{ fontSize: 18 }}>{p.emoji}</span>
+                <span>{p.name}</span>
+              </div>
+            ))}
+          </div>
+        </Card>
+      </div>
+    </Screen>
+  );
+}
+
+function IntroWaitScreen({ room, me }) {
+  return (
+    <Screen>
+      <div style={{ textAlign: 'center' }}>
+        <div style={{
+          color: 'var(--muted)', fontSize: 14, fontWeight: 800, letterSpacing: 4,
+          textTransform: 'uppercase', marginBottom: 12, animation: 'slideDown 0.4s ease-out',
+        }}>Question {room.current_round} / {room.total_rounds}</div>
+        <div style={{
+          fontFamily: 'Fredoka One', fontSize: 'clamp(72px, 20vw, 120px)',
+          background: 'linear-gradient(135deg, #00E5FF, #BF7FFF)',
+          WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
+          animation: 'popIn 0.6s cubic-bezier(.17,.67,.35,1.3) both',
+        }}>ROUND {room.current_round}</div>
+        <div style={{ marginTop: 20, fontSize: 16, color: 'var(--muted)', fontWeight: 700 }}>
+          Get ready…
+        </div>
+        <div style={{ marginTop: 28, display: 'inline-flex', alignItems: 'center', gap: 10, opacity: 0.8 }}>
+          <Avatar emoji={me.emoji} color={me.color} size={36}/>
+          <span style={{ fontWeight: 800 }}>{me.name}</span>
+          <span style={{ color: 'var(--muted)' }}>· {me.score} pts</span>
+        </div>
+      </div>
+    </Screen>
+  );
+}
+
+function GuessScreen({ room, round, me, myGuess }) {
+  const [submitting, setSubmitting] = useState(null);
+  const chosen = myGuess?.choice || null;
+
+  const submit = async (choice) => {
+    if (chosen || submitting) return;
+    setSubmitting(choice);
+    const { error } = await supabase.rpc('submit_guess', {
+      p_code: room.code, p_round: room.current_round, p_player: me.id, p_choice: choice,
+    });
+    setSubmitting(null);
+    if (error) alert(error.message);
+  };
+
+  if (!round) return <Screen><Spinner/></Screen>;
+
+  if (chosen) {
+    return (
+      <Screen bg="party">
+        <div style={{ width: '100%', maxWidth: 420, textAlign: 'center' }}>
+          <div style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 800, letterSpacing: 3, textTransform: 'uppercase' }}>
+            Locked in
+          </div>
+          <div style={{
+            fontFamily: 'Fredoka One', fontSize: 56, marginTop: 6,
+            background: 'linear-gradient(135deg, #39FF14, #00E5FF)',
+            WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
+            animation: 'popIn 0.5s cubic-bezier(.17,.67,.35,1.3) both',
+          }}>✓</div>
+          <div style={{ marginTop: 4, color: 'var(--muted)' }}>You guessed</div>
+          <Card style={{ marginTop: 16, padding: 20 }} glow={window.QB.avatarFor(chosen).color}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 14 }}>
+              <Avatar name={chosen} size={48}/>
+              <div style={{ fontFamily: 'Fredoka One', fontSize: 28 }}>{chosen}</div>
+            </div>
+          </Card>
+          <div style={{ marginTop: 24, width: '100%' }}>
+            <TimerBar startedAt={room.round_started_at} duration={room.round_duration_s}/>
+          </div>
+          <div style={{ marginTop: 20, color: 'var(--muted)', fontSize: 14, fontWeight: 700 }}>
+            Waiting for everyone else…
+          </div>
+        </div>
+      </Screen>
+    );
+  }
+
+  return (
+    <Screen bg="party">
+      <div style={{ width: '100%', maxWidth: 520 }}>
+        <div style={{
+          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          marginBottom: 10, fontSize: 12, fontWeight: 800, letterSpacing: 2,
+          textTransform: 'uppercase', color: 'var(--muted)',
+        }}>
+          <span>Q{room.current_round}/{room.total_rounds}</span>
+          <span>{me.score} pts</span>
+        </div>
+
+        <Card style={{ padding: 22, textAlign: 'center', marginBottom: 16 }} glow="#BF7FFF">
+          <div style={{ fontSize: 38, color: '#BF7FFF', fontFamily: 'Fredoka One', lineHeight: 0.6, opacity: 0.5 }}>"</div>
+          <div style={{
+            fontFamily: 'Fredoka One', fontSize: 'clamp(20px, 5.5vw, 28px)', lineHeight: 1.35,
+            animation: 'slideUp 0.4s ease-out', padding: '8px 0',
+          }}>{round.quote_text}</div>
+        </Card>
+
+        <div style={{ marginBottom: 16 }}>
+          <TimerBar startedAt={room.round_started_at} duration={room.round_duration_s}/>
+        </div>
+
+        <div style={{ display: 'grid', gap: 10 }}>
+          {round.options.map((opt, i) => {
+            const av = window.QB.avatarFor(opt);
+            const isSubmitting = submitting === opt;
+            return (
+              <button key={opt} onClick={() => submit(opt)} disabled={!!submitting}
+                style={{
+                  display: 'flex', alignItems: 'center', gap: 14,
+                  background: `${av.color}18`, border: `2px solid ${av.color}66`,
+                  borderRadius: 18, padding: '12px 16px',
+                  fontFamily: 'Fredoka One', fontSize: 22, color: 'var(--white)',
+                  textAlign: 'left', cursor: 'pointer',
+                  animation: `slideUp 0.3s ${i * 0.06}s ease-out both`,
+                  opacity: submitting && !isSubmitting ? 0.4 : 1,
+                  transition: 'all 0.15s',
+                }}>
+                <Avatar emoji={av.emoji} color={av.color} size={44}/>
+                <span style={{ flex: 1 }}>{opt}</span>
+                {isSubmitting && <Spinner size={18} color={av.color}/>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </Screen>
+  );
+}
+
+function RevealWaitScreen({ room, round, me, myGuess }) {
+  const correct = myGuess?.correct === true;
+  const answered = !!myGuess?.choice;
+  if (!round) return <Screen><Spinner/></Screen>;
+  const av = window.QB.avatarFor(round.speaker);
+  return (
+    <Screen bg="party">
+      <Confetti active={correct}/>
+      <div style={{ width: '100%', maxWidth: 420, textAlign: 'center' }}>
+        <div style={{ color: 'var(--muted)', fontSize: 12, fontWeight: 800, letterSpacing: 3, textTransform: 'uppercase' }}>
+          The answer was
+        </div>
+        <div style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 14,
+          marginTop: 10, animation: 'popIn 0.5s cubic-bezier(.17,.67,.35,1.3) both',
+        }}>
+          <Avatar name={round.speaker} size={72}/>
+          <div style={{
+            fontFamily: 'Fredoka One', fontSize: 44,
+            color: av.color, textShadow: `0 0 24px ${av.color}66`,
+          }}>{round.speaker}</div>
+        </div>
+
+        <Card style={{ marginTop: 18, padding: 18, fontStyle: 'italic', color: 'var(--muted)', fontSize: 14 }}>
+          "{round.quote_text}"
+        </Card>
+
+        <Card style={{
+          marginTop: 18, padding: 20,
+          background: correct ? 'rgba(57,255,20,0.08)' : 'rgba(255,107,157,0.08)',
+          border: `1px solid ${correct ? 'rgba(57,255,20,0.4)' : 'rgba(255,107,157,0.4)'}`,
+        }}>
+          {answered ? (
+            <>
+              <div style={{ fontSize: 44 }}>{correct ? '🎉' : '😅'}</div>
+              <div style={{ fontFamily: 'Fredoka One', fontSize: 28, color: correct ? '#39FF14' : '#FF6B9D' }}>
+                {correct ? '+100 pts!' : 'Missed it!'}
+              </div>
+              <div style={{ color: 'var(--muted)', fontSize: 14, marginTop: 4 }}>
+                You guessed <b style={{ color: 'var(--white)' }}>{myGuess.choice}</b>
+              </div>
+            </>
+          ) : (
+            <>
+              <div style={{ fontSize: 40 }}>⏳</div>
+              <div style={{ color: 'var(--muted)' }}>No guess submitted.</div>
+            </>
+          )}
+          <div style={{ marginTop: 14, fontSize: 14, color: 'var(--muted)' }}>
+            Score: <span style={{ color: '#FFE135', fontFamily: 'Fredoka One', fontSize: 22 }}>{me.score}</span>
+          </div>
+        </Card>
+
+        <div style={{ marginTop: 20, color: 'var(--muted)', fontSize: 13, fontWeight: 700 }}>
+          Waiting for host…
+        </div>
+      </div>
+    </Screen>
+  );
+}
+
+function FinalScreen({ room, me, players }) {
+  const sorted = [...players].sort((a, b) => b.score - a.score);
+  const myRank = sorted.findIndex(p => p.id === me.id) + 1;
+  const medals = ['🥇','🥈','🥉'];
+  const podiumColors = ['#FFE135','#C0C0C0','#CD7F32'];
+  const iWon = myRank === 1;
+  return (
+    <Screen bg="radial">
+      <Confetti active={iWon}/>
+      <div style={{ width: '100%', maxWidth: 440 }}>
+        <div style={{ textAlign: 'center', animation: 'slideDown 0.5s ease-out' }}>
+          <div style={{ fontSize: 56, animation: iWon ? 'crownBounce 1.5s ease-in-out infinite' : 'none' }}>
+            {iWon ? '👑' : '🎮'}
+          </div>
+          <div style={{
+            fontFamily: 'Fredoka One', fontSize: 44,
+            background: 'linear-gradient(135deg, #FFE135, #FF9F43)',
+            WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent',
+          }}>{iWon ? 'You Won!' : `#${myRank}`}</div>
+          <div style={{ color: 'var(--muted)', marginTop: 4 }}>
+            {me.score} pts · {sorted.length} players
+          </div>
+        </div>
+
+        <div style={{ marginTop: 24, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {sorted.map((p, i) => (
+            <div key={p.id} style={{
+              display: 'flex', alignItems: 'center', gap: 14,
+              background: p.id === me.id ? 'rgba(255,225,53,0.1)' : 'var(--card)',
+              border: p.id === me.id ? '1px solid rgba(255,225,53,0.4)' : '1px solid var(--card-border)',
+              borderRadius: 18, padding: '12px 16px',
+              animation: `slideUp 0.3s ${i * 0.05}s ease-out both`,
+            }}>
+              <div style={{
+                fontFamily: 'Fredoka One', fontSize: 22, width: 36, textAlign: 'center',
+                color: i < 3 ? podiumColors[i] : 'var(--muted)',
+              }}>{i < 3 ? medals[i] : `#${i+1}`}</div>
+              <Avatar emoji={p.emoji} color={p.color} size={40}/>
+              <div style={{ flex: 1, fontFamily: 'Fredoka One', fontSize: 20 }}>{p.name}</div>
+              <div style={{
+                fontFamily: 'Fredoka One', fontSize: 22,
+                color: i < 3 ? podiumColors[i] : 'var(--white)',
+              }}>{p.score}</div>
+            </div>
+          ))}
+        </div>
+
+        <div style={{ textAlign: 'center', marginTop: 24 }}>
+          <div style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 700 }}>
+            Waiting for host to start a new game…
+          </div>
+        </div>
+      </div>
+    </Screen>
+  );
+}
+
+// ── App ──────────────────────────────────────────────────────────────────────
+function App() {
+  const [code, setCode] = useState(() => getUrlCode());
+  const { room, missing } = useRoom(code);
+  const players = usePlayers(code);
+
+  // Player identity — from localStorage keyed on room code.
+  const [me, setMe] = useState(() => code ? window.QB.getSavedPlayer(code) : null);
+  useEffect(() => {
+    if (!code) { setMe(null); return; }
+    setMe(window.QB.getSavedPlayer(code));
+  }, [code]);
+
+  // Keep `me` in sync with the server row (score updates, etc.).
+  const liveMe = useMemo(
+    () => me ? players.find(p => p.id === me.id) : null,
+    [me, players]
+  );
+  useEffect(() => {
+    if (liveMe && me && (liveMe.score !== me.score || liveMe.emoji !== me.emoji)) {
+      window.QB.savePlayer(code, liveMe);
+      setMe(liveMe);
+    }
+  }, [liveMe]);
+
+  // If our saved player id isn't in the room any more, clear it (room restarted
+  // without us, or host wiped players).
+  useEffect(() => {
+    if (!code || !me || players.length === 0) return;
+    const stillHere = players.some(p => p.id === me.id);
+    if (!stillHere) {
+      window.QB.clearPlayer(code);
+      setMe(null);
+    }
+  }, [players.length, me?.id]);
+
+  const round = useRound(code, room?.current_round || 0);
+  const myGuess = useMyGuess(code, room?.current_round || 0, me?.id);
+
+  // 1. No code yet — ask for one.
+  if (!code) {
+    return <CodeEntryScreen onCode={(c) => { setCode(c); }}/>;
+  }
+  // 2. Code is bad / room gone.
+  if (missing) {
+    return (
+      <Screen bg="radial">
+        <Card style={{ padding: 28, textAlign: 'center', maxWidth: 360 }}>
+          <div style={{ fontSize: 40 }}>🤔</div>
+          <div style={{ fontFamily: 'Fredoka One', fontSize: 22, marginTop: 8 }}>Room <span style={{ color: '#FFE135' }}>{code}</span> not found</div>
+          <div style={{ color: 'var(--muted)', fontSize: 14, marginTop: 6 }}>
+            Double-check with your host.
+          </div>
+          <Btn variant="ghost" size="md" style={{ marginTop: 18 }} onClick={() => {
+            setUrlCode('');
+            window.QB.clearPlayer(code);
+            setCode('');
+          }}>← Try another code</Btn>
+        </Card>
+      </Screen>
+    );
+  }
+  // 3. Still loading room.
+  if (!room) return <Screen><Spinner size={36}/></Screen>;
+
+  // 4. Not joined yet.
+  if (!me) {
+    if (room.state !== 'lobby') {
+      return (
+        <Screen bg="radial">
+          <Card style={{ padding: 28, textAlign: 'center', maxWidth: 360 }}>
+            <div style={{ fontSize: 40 }}>🔒</div>
+            <div style={{ fontFamily: 'Fredoka One', fontSize: 22, marginTop: 8 }}>Game in progress</div>
+            <div style={{ color: 'var(--muted)', fontSize: 14, marginTop: 6 }}>
+              Hang tight — join will open when this round wraps up.
+            </div>
+          </Card>
+        </Screen>
+      );
+    }
+    return <JoinFormScreen code={code} onJoined={setMe} onChangeCode={() => {
+      setUrlCode(''); setCode('');
+    }}/>;
+  }
+
+  // 5. Route on room state.
+  const viewMe = liveMe || me;
+  switch (room.state) {
+    case 'lobby':
+      return <LobbyWaitScreen me={viewMe} players={players}/>;
+    case 'intro':
+      return <IntroWaitScreen room={room} me={viewMe}/>;
+    case 'guess':
+      return <GuessScreen room={room} round={round} me={viewMe} myGuess={myGuess}/>;
+    case 'reveal':
+    case 'leaderboard':
+      return <RevealWaitScreen room={room} round={round} me={viewMe} myGuess={myGuess}/>;
+    case 'final':
+      return <FinalScreen room={room} me={viewMe} players={players}/>;
+    default:
+      return <Screen><div style={{ color: 'var(--muted)' }}>Unknown state: {room.state}</div></Screen>;
+  }
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>

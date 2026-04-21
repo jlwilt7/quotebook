@@ -1,0 +1,14 @@
+# Raw quote books — kept out of git so the quotes aren't public on GitHub.
+# The database is the source of truth once they've been ingested.
+*.txt
+
+# Standalone single-player game embeds every quote as plaintext.
+Quote Book Game.html
+
+# Node
+node_modules/
+
+# Editor / OS noise
+.DS_Store
+.vscode/
+.idea/
